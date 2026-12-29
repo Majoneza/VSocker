@@ -19,7 +19,7 @@
         ];
         vsocker = pkgs.stdenv.mkDerivation {
           pname = "vsocker";
-          version = "1.1.0";
+          version = "1.2.0";
           src = self;
           buildInputs = solverBuildInputs;
           nativeBuildInputs = solverNativeBuildInputs;
