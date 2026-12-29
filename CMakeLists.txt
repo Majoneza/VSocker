@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 # Project definition
-project(VSocker VERSION 1.3.0 LANGUAGES C)
+project(VSocker VERSION 1.4.0 LANGUAGES C)
 
 # Set C standard
 set(CMAKE_C_STANDARD 11)
@@ -22,10 +22,12 @@ add_compile_options(
 include_directories(include)
 
 # Host executable
-add_executable(vsocker_host src/host.c src/lib.c)
+add_executable(vsocker_host src/main.c)
+
+target_compile_definitions(vsocker_host PUBLIC VSOCKER_HOST)
 
 # Guest executable
-add_executable(vsocker_guest src/guest.c src/lib.c)
+add_executable(vsocker_guest src/main.c)
 
 # Install
 install(TARGETS

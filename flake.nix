@@ -17,7 +17,7 @@
         ];
         vsocker = staticPkgs.stdenv.mkDerivation {
           pname = "vsocker";
-          version = "1.3.0";
+          version = "1.4.0";
           src = self;
           nativeBuildInputs = solverNativeBuildInputs;
           cmakeFlags = [
