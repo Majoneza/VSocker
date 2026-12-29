@@ -1,151 +1,41 @@
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
 
+#include <stdio.h>
 #include <stdlib.h>
-#include <stdint.h>
 #include <string.h>
 #include <unistd.h>
 #include <limits.h>
 #include <poll.h>
 #include <fcntl.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <linux/vm_sockets.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <sys/eventfd.h>
 #include <err.h>
 #include <errno.h>
+#include <liburing.h>
 
-#define BUFFER_SIZE 4096
+#define BUFFER_SIZE 8192
+#define QUEUE_DEPTH 5
 
-static int is_fd_fifo(int fd)
+static int check_io_uring_splice_supported(struct io_uring *ring)
 {
-    struct stat st;
-
-    if (fstat(fd, &st) == -1)
-    {
-        return -1;
-    }
-
-    return S_ISFIFO(st.st_mode) ? 1 : 0;
-}
-
-static void copy_data_via_splice(int fd_in, int fd_out)
-{
-    ssize_t ret;
-
-    while (1)
-    {
-        ret = splice(fd_in, NULL, fd_out, NULL, BUFFER_SIZE, SPLICE_F_MOVE);
-        if (ret == -1)
-        {
-            err(EXIT_FAILURE, "splice");
-        }
-        else if (ret == 0)
-        {
-            break;
-        }
-    }
-}
-
-static void copy_data_via_loop(int fd_in, int fd_out)
-{
-    uint8_t buffer[BUFFER_SIZE];
-    ssize_t size;
-    ssize_t offset;
-    ssize_t written;
-
-    while (1)
-    {
-        size = read(fd_in, buffer, sizeof(buffer));
-
-        if (size == -1)
-        {
-            if (errno == EINTR)
-            {
-                continue;
-            }
-
-            err(EXIT_FAILURE, "read");
-        }
-        else if (size == 0)
-        {
-            break;
-        }
-
-        offset = 0;
-
-        while (offset < size)
-        {
-            written = write(fd_out, buffer + offset, size - offset);
-
-            if (written == -1)
-            {
-                if (errno == EINTR)
-                {
-                    continue;
-                }
-
-                err(EXIT_FAILURE, "write");
-            }
-            else if (written == 0)
-            {
-                errx(EXIT_FAILURE, "write");
-            }
-
-            offset += written;
-        }
-    }
-}
-
-static void copy_data_left(int fd_in, int fd_out)
-{
+    struct io_uring_probe *probe;
     int ret;
 
-    ret = is_fd_fifo(fd_in);
-    if (ret == -1)
+    probe = io_uring_get_probe_ring(ring);
+    if (probe == NULL)
     {
-        // sensible fallback
-        ret = 0;
+        return 0;
     }
 
-    if (ret == 1)
-    {
-        copy_data_via_splice(fd_in, fd_out);
-    }
-    else
-    {
-        copy_data_via_loop(fd_in, fd_out);
-    }
-}
+    ret = io_uring_opcode_supported(probe, IORING_OP_SPLICE);
 
-static void copy_data_right(int fd_in, int fd_out)
-{
-    int ret;
+    io_uring_free_probe(probe);
 
-    ret = is_fd_fifo(fd_out);
-    if (ret == -1)
-    {
-        // sensible fallback
-        ret = 0;
-    }
-
-    if (ret == 1)
-    {
-        copy_data_via_splice(fd_in, fd_out);
-    }
-    else
-    {
-        copy_data_via_loop(fd_in, fd_out);
-    }
-}
-
-static void copy_data_from_stdin_to_socket(int sock)
-{
-    copy_data_left(STDIN_FILENO, sock);
-}
-
-static void copy_data_from_socket_to_stdout(int sock)
-{
-    copy_data_right(sock, STDOUT_FILENO);
+    return ret;
 }
 
 #ifdef VSOCKER_HOST
@@ -158,7 +48,8 @@ static int create_host_socket(unsigned port)
     sock = socket(AF_VSOCK, SOCK_STREAM, 0);
     if (sock == -1)
     {
-        err(EXIT_FAILURE, "socket");
+        warn("socket");
+        return -1;
     }
 
     memset(&addr, 0, sizeof(addr));
@@ -169,13 +60,17 @@ static int create_host_socket(unsigned port)
     ret = bind(sock, (struct sockaddr *)&addr, sizeof(addr));
     if (ret == -1)
     {
-        err(EXIT_FAILURE, "bind");
+        warn("bind");
+        close(sock);
+        return -1;
     }
 
     ret = listen(sock, 1);
     if (ret == -1)
     {
-        err(EXIT_FAILURE, "listen");
+        warn("listen");
+        close(sock);
+        return -1;
     }
 
     int client_sock;
@@ -187,13 +82,17 @@ static int create_host_socket(unsigned port)
     client_sock = accept(sock, (struct sockaddr *)&client_addr, &client_socklen);
     if (client_sock == -1)
     {
-        err(EXIT_FAILURE, "accept");
+        warn("accept");
+        close(sock);
+        return -1;
     }
 
     ret = close(sock);
     if (ret == -1)
     {
-        err(EXIT_FAILURE, "close");
+        warn("close");
+        close(client_sock);
+        return -1;
     }
 
     return client_sock;
@@ -208,7 +107,8 @@ static int create_guest_socket(unsigned port)
     sock = socket(AF_VSOCK, SOCK_STREAM, 0);
     if (sock == -1)
     {
-        err(EXIT_FAILURE, "socket");
+        warn("socket");
+        return -1;
     }
 
     memset(&addr, 0, sizeof(addr));
@@ -219,14 +119,38 @@ static int create_guest_socket(unsigned port)
     ret = connect(sock, (struct sockaddr *)&addr, sizeof(addr));
     if (ret == -1)
     {
-        err(EXIT_FAILURE, "connect");
+        warn("connect");
+        close(sock);
+        return -1;
     }
 
     return sock;
 }
 #endif
 
-static int get_port(void)
+static int register_io_uring_eventfd(struct io_uring *ring)
+{
+    int fd;
+    int ret;
+
+    fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (fd == -1)
+    {
+        warn("eventfd");
+        return -1;
+    }
+
+    ret = io_uring_register_eventfd(ring, fd);
+    if (ret < 0)
+    {
+        warn("io_uring_register_eventfd");
+        return -1;
+    }
+
+    return fd;
+}
+
+static long get_port(void)
 {
     const char *env;
 
@@ -243,21 +167,299 @@ static int get_port(void)
 
     if (errno == ERANGE || end == env || *end != '\0')
     {
+        warnx("invalid socket port");
         return -1;
     }
 
-    if (value < INT_MIN || value > INT_MAX)
+    if (value < 1024 || value > UINT_MAX)
     {
+        warnx("invalid socket port range");
         return -1;
     }
 
-    return (int)value;
+    return value;
+}
+
+enum vfd_type
+{
+    VFD_RING = 0,
+    VFD_STDIN = 1,
+    VFD_SOCK = 2,
+    VFD_COUNT = 3
+};
+
+enum transfer_type
+{
+    TT_STDIN,
+    TT_SOCK
+};
+
+enum transfer_stage
+{
+    TS_INVALID,
+    TS_SPLICE,
+    TS_READ,
+    TS_WRITE
+};
+
+struct transfer
+{
+    enum transfer_type type;
+    int fd_in;
+    int fd_out;
+    int splice_supported;
+
+    int open;
+    int in_progress;
+    uint8_t *buffer;
+
+    enum transfer_stage stage;
+
+    size_t offset;
+    size_t total;
+};
+
+static int transfer_ready(struct transfer *tf)
+{
+    return tf->open && !tf->in_progress;
+}
+
+static int prepare_tranfer(struct io_uring *ring, struct transfer *tf)
+{
+    struct io_uring_sqe *sqe;
+
+    sqe = io_uring_get_sqe(ring);
+    if (sqe == NULL)
+    {
+        warnx("io_uring queue full");
+        return -1;
+    }
+
+    if (tf->stage == TS_SPLICE)
+    {
+        io_uring_prep_splice(sqe, tf->fd_in, -1, tf->fd_out, -1, BUFFER_SIZE, 0);
+    }
+    else if (tf->stage == TS_READ)
+    {
+        if (tf->buffer == NULL)
+        {
+            tf->buffer = calloc(1, BUFFER_SIZE);
+        }
+        if (tf->buffer == NULL)
+        {
+            warnx("heap alloc fail");
+            return -1;
+        }
+        io_uring_prep_read(sqe, tf->fd_in, tf->buffer, BUFFER_SIZE, -1);
+    }
+    else if (tf->stage == TS_WRITE)
+    {
+        if (tf->total <= tf->offset)
+        {
+            warnx("invalid transfer offset");
+            return -1;
+        }
+        if (tf->buffer == NULL)
+        {
+            warnx("invalid transfer buffer");
+            return -1;
+        }
+        io_uring_prep_write(sqe, tf->fd_out, tf->buffer + tf->offset, (tf->total - tf->offset), -1);
+    }
+    else
+    {
+        warnx("invalid tranfer stage");
+        return -1;
+    }
+
+    io_uring_sqe_set_data(sqe, tf);
+
+    return 0;
+}
+
+static int start_data_copy(struct io_uring *ring, struct transfer *tf)
+{
+    int ret;
+
+    tf->stage = tf->splice_supported ? TS_SPLICE : TS_READ;
+    tf->offset = 0;
+    tf->total = BUFFER_SIZE;
+
+    ret = prepare_tranfer(ring, tf);
+    if (ret == -1)
+    {
+        warnx("prepare_tranfer");
+        return -1;
+    }
+
+    ret = io_uring_submit(ring);
+    if (ret < 0)
+    {
+        warn("io_uring_submit");
+        return -1;
+    }
+
+    tf->in_progress = 1;
+
+    return 0;
+}
+
+static int process_io_uring_completions(struct io_uring *ring)
+{
+    struct io_uring_cqe *cqe;
+    struct transfer *tf;
+    unsigned head;
+    unsigned count;
+    int submitted;
+    int ret;
+
+    submitted = 0;
+    count = 0;
+
+    io_uring_for_each_cqe(ring, head, cqe)
+    {
+        ret = cqe->res;
+        tf = io_uring_cqe_get_data(cqe);
+
+        if (ret < 0)
+        {
+            if (tf->stage == TS_SPLICE)
+            {
+                if (ret == -EINVAL || ret == -ENOSYS || ret == -EOPNOTSUPP)
+                {
+                    tf->splice_supported = 0;
+                    tf->stage = TS_READ;
+
+                    ret = prepare_tranfer(ring, tf);
+                    if (ret == -1)
+                    {
+                        return -1;
+                    }
+
+                    submitted = 1;
+                }
+                else
+                {
+                    warnx("complete error");
+                    return -1;
+                }
+            }
+            else
+            {
+                if (ret == -EINTR)
+                {
+                    ret = prepare_tranfer(ring, tf);
+                    if (ret == -1)
+                    {
+                        return -1;
+                    }
+
+                    submitted = 1;
+                }
+                else
+                {
+                    warnx("complete error");
+                    return -1;
+                }
+            }
+        }
+        else
+        {
+            if (ret == 0)
+            {
+                // EOF
+                if (tf->stage == TS_SPLICE || tf->stage == TS_READ)
+                {
+                    if (tf->type == TT_STDIN)
+                    {
+                        ret = shutdown(tf->fd_out, SHUT_WR);
+                        if (ret == -1)
+                        {
+                            warn("shutdown");
+                            return -1;
+                        }
+                    }
+                    tf->open = 0;
+                    tf->in_progress = 0;
+                }
+                else
+                {
+                    warnx("transfer EOF");
+                    return -1;
+                }
+            }
+            else
+            {
+                // ret > 0
+                if (tf->stage == TS_SPLICE)
+                {
+                    tf->in_progress = 0;
+                }
+                else if (tf->stage == TS_READ)
+                {
+                    tf->stage = TS_WRITE;
+                    tf->offset = 0;
+                    tf->total = ret;
+
+                    ret = prepare_tranfer(ring, tf);
+                    if (ret == -1)
+                    {
+                        return -1;
+                    }
+
+                    submitted = 1;
+                }
+                else if (tf->stage == TS_WRITE)
+                {
+                    tf->offset += ret;
+
+                    if (tf->offset == tf->total)
+                    {
+                        tf->in_progress = 0;
+                    }
+                    else
+                    {
+                        ret = prepare_tranfer(ring, tf);
+                        if (ret == -1)
+                        {
+                            return -1;
+                        }
+
+                        submitted = 1;
+                    }
+                }
+                else
+                {
+                    warnx("invalid tranfer stage");
+                    return -1;
+                }
+            }
+        }
+
+        ++count;
+    }
+
+    io_uring_cq_advance(ring, count);
+
+    if (submitted)
+    {
+        ret = io_uring_submit(ring);
+        if (ret < 0)
+        {
+            warn("io_uring_submit");
+            return -1;
+        }
+    }
+
+    return 0;
 }
 
 int main(void)
 {
     int sock;
-    int port;
+    long port;
+    struct io_uring ring;
+    int ring_fd;
     int ret;
 
     port = get_port();
@@ -277,51 +479,187 @@ int main(void)
         err(EXIT_FAILURE, "create_socket");
     }
 
-    struct pollfd fds[2];
-    memset(&fds, 0, sizeof(fds));
-    fds[0].fd = STDIN_FILENO;
-    fds[0].events = POLLIN;
-    fds[1].fd = sock;
-    fds[1].events = POLLIN;
-
-    while (1)
+    ret = io_uring_queue_init(QUEUE_DEPTH, &ring, 0);
+    if (ret < 0)
     {
-        ret = poll(fds, 2, -1);
+        close(sock);
+        err(EXIT_FAILURE, "io_uring_queue_init");
+    }
+
+    ring_fd = register_io_uring_eventfd(&ring);
+    if (ring_fd == -1)
+    {
+        close(sock);
+        io_uring_queue_exit(&ring);
+        err(EXIT_FAILURE, "register_io_uring_eventfd");
+    }
+
+    int splice_supported;
+    splice_supported = check_io_uring_splice_supported(&ring);
+
+    struct transfer tf_stdin;
+    tf_stdin.type = TT_STDIN;
+    tf_stdin.fd_in = STDIN_FILENO;
+    tf_stdin.fd_out = sock;
+    tf_stdin.splice_supported = splice_supported;
+    tf_stdin.open = 1;
+    tf_stdin.in_progress = 0;
+    tf_stdin.buffer = NULL;
+    tf_stdin.stage = TS_INVALID;
+    tf_stdin.offset = 0;
+    tf_stdin.total = 0;
+
+    struct transfer tf_sock;
+    tf_sock.type = TT_SOCK;
+    tf_sock.fd_in = sock;
+    tf_sock.fd_out = STDOUT_FILENO;
+    tf_sock.splice_supported = splice_supported;
+    tf_sock.open = 1;
+    tf_sock.in_progress = 0;
+    tf_sock.buffer = NULL;
+    tf_sock.stage = TS_INVALID;
+    tf_sock.offset = 0;
+    tf_sock.total = 0;
+
+    struct pollfd fds[3];
+    memset(&fds, 0, sizeof(fds));
+    fds[VFD_RING].fd = ring_fd;
+    fds[VFD_RING].events = POLLIN;
+    fds[VFD_STDIN].fd = STDIN_FILENO;
+    fds[VFD_STDIN].events = POLLIN;
+    fds[VFD_SOCK].fd = sock;
+    fds[VFD_SOCK].events = POLLIN | POLLRDHUP;
+
+    int error_encountered;
+    error_encountered = 0;
+
+    while (tf_stdin.open || tf_sock.open)
+    {
+        fds[VFD_STDIN].events = transfer_ready(&tf_stdin) ? POLLIN : 0;
+        fds[VFD_SOCK].events = transfer_ready(&tf_sock) ? (POLLIN | POLLRDHUP) : 0;
+
+        ret = poll(fds, VFD_COUNT, -1);
         if (ret == -1)
         {
-            err(EXIT_FAILURE, "poll");
+            warn("poll");
+            error_encountered = 1;
+            break;
         }
 
-        if (fds[0].revents != 0)
+        if (fds[VFD_RING].revents & POLLIN)
         {
-            if (fds[0].revents & POLLIN)
+            uint64_t count;
+            while (read(ring_fd, &count, sizeof(count)) == sizeof(count));
+
+            ret = process_io_uring_completions(&ring);
+            if (ret < 0)
             {
-                copy_data_from_stdin_to_socket(sock);
-            }
-            else
-            {
+                warn("process_io_uring_completions");
+                error_encountered = 1;
                 break;
             }
         }
-
-        if (fds[1].revents != 0)
+        if (fds[VFD_RING].revents & POLLHUP)
         {
-            if (fds[1].revents & POLLIN)
+            warnx("eventfd POLLHUP");
+            error_encountered = 1;
+            break;
+        }
+        if (fds[VFD_RING].revents & POLLERR)
+        {
+            warnx("eventfd POLLERR");
+            error_encountered = 1;
+            break;
+        }
+        if (fds[VFD_RING].revents & POLLNVAL)
+        {
+            warnx("eventfd POLLNVAL");
+            error_encountered = 1;
+            break;
+        }
+
+        if (fds[VFD_STDIN].revents & (POLLIN | POLLHUP))
+        {
+            if (transfer_ready(&tf_stdin))
             {
-                copy_data_from_socket_to_stdout(sock);
+                ret = start_data_copy(&ring, &tf_stdin);
+                if (ret == -1)
+                {
+                    warn("start_data_copy");
+                    error_encountered = 1;
+                    break;
+                }
             }
-            else
+        }
+        if (fds[VFD_STDIN].revents & POLLERR)
+        {
+            warnx("STDIN POLLERR");
+            error_encountered = 1;
+            break;
+        }
+        if (fds[VFD_STDIN].revents & POLLNVAL)
+        {
+            warnx("STDIN POLLNVAL");
+            error_encountered = 1;
+            break;
+        }
+
+        if (fds[VFD_SOCK].revents & POLLHUP)
+        {
+            break;
+        }
+        if (fds[VFD_SOCK].revents & (POLLIN | POLLRDHUP))
+        {
+            if (transfer_ready(&tf_sock))
             {
-                break;
+                ret = start_data_copy(&ring, &tf_sock);
+                if (ret == -1)
+                {
+                    warn("start_data_copy");
+                    error_encountered = 1;
+                    break;
+                }
             }
+        }
+        if (fds[VFD_SOCK].revents & POLLERR)
+        {
+            warnx("socket POLLERR");
+            error_encountered = 1;
+            break;
+        }
+        if (fds[VFD_SOCK].revents & POLLNVAL)
+        {
+            warnx("socket POLLNVAL");
+            error_encountered = 1;
+            break;
         }
     }
+
+    ret = close(ring_fd);
+    if (ret == -1)
+    {
+        warn("close");
+        error_encountered = 1;
+    }
+
+    io_uring_queue_exit(&ring);
 
     ret = close(sock);
     if (ret == -1)
     {
-        err(EXIT_FAILURE, "close");
+        warn("close");
+        error_encountered = 1;
     }
 
-    return EXIT_SUCCESS;
+    if (tf_stdin.buffer != NULL)
+    {
+        free(tf_stdin.buffer);
+    }
+
+    if (tf_sock.buffer != NULL)
+    {
+        free(tf_sock.buffer);
+    }
+
+    return error_encountered ? EXIT_FAILURE : EXIT_SUCCESS;
 }
