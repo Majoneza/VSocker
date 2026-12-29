@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 # Project definition
-project(VSocker VERSION 1.2.0 LANGUAGES C)
+project(VSocker VERSION 1.3.0 LANGUAGES C)
 
 # Set C standard
 set(CMAKE_C_STANDARD 11)

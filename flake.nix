@@ -10,20 +10,19 @@
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = import nixpkgs { inherit system; };
-        solverBuildInputs = [
-          # packages
-        ];
+        staticPkgs = pkgs.pkgsStatic;
         solverNativeBuildInputs = [
           pkgs.cmake
           pkgs.ninja
         ];
-        vsocker = pkgs.stdenv.mkDerivation {
+        vsocker = staticPkgs.stdenv.mkDerivation {
           pname = "vsocker";
-          version = "1.2.0";
+          version = "1.3.0";
           src = self;
-          buildInputs = solverBuildInputs;
           nativeBuildInputs = solverNativeBuildInputs;
-          cmakeFlags = [ "-DCMAKE_BUILD_TYPE=Release" ];
+          cmakeFlags = [
+            "-DCMAKE_BUILD_TYPE=Release"
+          ];
           installPhase = "cmake --install .";
         };
       in
@@ -35,7 +34,7 @@
           buildInputs = [
             pkgs.gcc
             pkgs.clang-tools
-          ] ++ solverNativeBuildInputs ++ solverBuildInputs;
+          ] ++ solverNativeBuildInputs;
         };
       });
 }
