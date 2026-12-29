@@ -35,10 +35,8 @@ jobs:
 
           mkdir release
 
-          tar -czf "release/vsocker-${VERSION}-linux-x86_64.tar.gz" \
-            -C result/bin \
-            vsocker_host \
-            vsocker_guest
+          mv result/bin/vsocker_host release/vsocker-host-${VERSION}-linux-x86_64
+          mv result/bin/vsocker_guest release/vsocker-guest-${VERSION}-linux-x86_64
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
