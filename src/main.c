@@ -3,6 +3,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <unistd.h>
 #include <limits.h>
@@ -15,6 +16,7 @@
 #include <sys/eventfd.h>
 #include <err.h>
 #include <errno.h>
+#include <signal.h>
 #include <liburing.h>
 
 #define BUFFER_SIZE 8192
@@ -144,6 +146,7 @@ static int register_io_uring_eventfd(struct io_uring *ring)
     if (ret < 0)
     {
         warn("io_uring_register_eventfd");
+        close(fd);
         return -1;
     }
 
@@ -157,7 +160,7 @@ static long get_port(void)
     env = getenv("VSOCKER_PORT");
     if (env == NULL)
     {
-        return -1;
+        return 0;
     }
 
     char *end;
@@ -199,7 +202,9 @@ enum transfer_stage
     TS_INVALID,
     TS_SPLICE,
     TS_READ,
-    TS_WRITE
+    TS_WRITE,
+    TS_POLL_READ,
+    TS_POLL_WRITE
 };
 
 struct transfer
@@ -224,9 +229,52 @@ static int transfer_ready(struct transfer *tf)
     return tf->open && !tf->in_progress;
 }
 
-static int prepare_tranfer(struct io_uring *ring, struct transfer *tf)
+static int prepare_transfer(struct io_uring *ring, struct transfer *tf)
 {
     struct io_uring_sqe *sqe;
+
+    if (tf->stage == TS_SPLICE)
+    {
+        // no checks
+    }
+    else if (tf->stage == TS_READ)
+    {
+        if (tf->buffer == NULL)
+        {
+            tf->buffer = calloc(1, BUFFER_SIZE);
+        }
+        if (tf->buffer == NULL)
+        {
+            warnx("heap alloc fail");
+            return -1;
+        }
+    }
+    else if (tf->stage == TS_WRITE)
+    {
+        if (tf->total <= tf->offset)
+        {
+            warnx("invalid transfer offset");
+            return -1;
+        }
+        if (tf->buffer == NULL)
+        {
+            warnx("invalid transfer buffer");
+            return -1;
+        }
+    }
+    else if (tf->stage == TS_POLL_READ)
+    {
+        // no checks
+    }
+    else if (tf->stage == TS_POLL_WRITE)
+    {
+        // no checks
+    }
+    else
+    {
+        warnx("invalid transfer stage");
+        return -1;
+    }
 
     sqe = io_uring_get_sqe(ring);
     if (sqe == NULL)
@@ -241,35 +289,19 @@ static int prepare_tranfer(struct io_uring *ring, struct transfer *tf)
     }
     else if (tf->stage == TS_READ)
     {
-        if (tf->buffer == NULL)
-        {
-            tf->buffer = calloc(1, BUFFER_SIZE);
-        }
-        if (tf->buffer == NULL)
-        {
-            warnx("heap alloc fail");
-            return -1;
-        }
         io_uring_prep_read(sqe, tf->fd_in, tf->buffer, BUFFER_SIZE, -1);
     }
     else if (tf->stage == TS_WRITE)
     {
-        if (tf->total <= tf->offset)
-        {
-            warnx("invalid transfer offset");
-            return -1;
-        }
-        if (tf->buffer == NULL)
-        {
-            warnx("invalid transfer buffer");
-            return -1;
-        }
         io_uring_prep_write(sqe, tf->fd_out, tf->buffer + tf->offset, (tf->total - tf->offset), -1);
     }
-    else
+    else if (tf->stage == TS_POLL_READ)
     {
-        warnx("invalid tranfer stage");
-        return -1;
+        io_uring_prep_poll_add(sqe, tf->fd_in, POLLIN);
+    }
+    else if (tf->stage == TS_POLL_WRITE)
+    {
+        io_uring_prep_poll_add(sqe, tf->fd_out, POLLOUT);
     }
 
     io_uring_sqe_set_data(sqe, tf);
@@ -285,10 +317,10 @@ static int start_data_copy(struct io_uring *ring, struct transfer *tf)
     tf->offset = 0;
     tf->total = BUFFER_SIZE;
 
-    ret = prepare_tranfer(ring, tf);
+    ret = prepare_transfer(ring, tf);
     if (ret == -1)
     {
-        warnx("prepare_tranfer");
+        warnx("prepare_transfer");
         return -1;
     }
 
@@ -319,18 +351,145 @@ static int process_io_uring_completions(struct io_uring *ring)
     io_uring_for_each_cqe(ring, head, cqe)
     {
         ret = cqe->res;
-        tf = io_uring_cqe_get_data(cqe);
 
-        if (ret < 0)
+        tf = io_uring_cqe_get_data(cqe);
+        if (tf == NULL)
+        {
+            warnx("io_uring_cqe_get_data");
+            return -1;
+        }
+
+        // splice unsupported
+        if (tf->stage == TS_SPLICE && (ret == -EINVAL || ret == -ENOSYS || ret == -EOPNOTSUPP || ret == -EXDEV))
+        {
+            tf->splice_supported = 0;
+            tf->stage = TS_READ;
+
+            ret = prepare_transfer(ring, tf);
+            if (ret == -1)
+            {
+                return -1;
+            }
+
+            submitted = 1;
+        }
+        // non-blocking descriptor
+        else if ((tf->stage == TS_READ || tf->stage == TS_WRITE) && (ret == -EAGAIN || ret == -EWOULDBLOCK))
+        {
+            if (tf->stage == TS_READ)
+            {
+                tf->stage = TS_POLL_READ;
+            }
+            else if (tf->stage == TS_WRITE)
+            {
+                tf->stage = TS_POLL_WRITE;
+            }
+            else
+            {
+                warnx("transfer stage");
+                return -1;
+            }
+
+            ret = prepare_transfer(ring, tf);
+            if (ret == -1)
+            {
+                return -1;
+            }
+
+            submitted = 1;
+        }
+        // retry
+        else if (ret == -EINTR)
+        {
+            ret = prepare_transfer(ring, tf);
+            if (ret == -1)
+            {
+                return -1;
+            }
+
+            submitted = 1;
+        }
+        // other errors
+        else if (ret < 0)
+        {
+            warnx("complete error");
+            return -1;
+        }
+        // poll (ret >= 0)
+        else if (tf->stage == TS_POLL_READ || tf->stage == TS_POLL_WRITE)
+        {
+            if (tf->stage == TS_POLL_READ)
+            {
+                tf->stage = TS_READ;
+            }
+            else if (tf->stage == TS_POLL_WRITE)
+            {
+                tf->stage = TS_WRITE;
+            }
+            else
+            {
+                warnx("transfer poll stage");
+                return -1;
+            }
+
+            ret = prepare_transfer(ring, tf);
+            if (ret == -1)
+            {
+                return -1;
+            }
+
+            submitted = 1;
+        }
+        // EOF
+        else if (ret == 0)
+        {
+            if (tf->stage == TS_WRITE)
+            {
+                warnx("transfer EOF");
+                return -1;
+            }
+
+            if (tf->type == TT_STDIN)
+            {
+                ret = shutdown(tf->fd_out, SHUT_WR);
+                if (ret == -1)
+                {
+                    warn("shutdown");
+                    return -1;
+                }
+            }
+
+            tf->open = 0;
+            tf->in_progress = 0;
+        }
+        // ret > 0
+        else
         {
             if (tf->stage == TS_SPLICE)
             {
-                if (ret == -EINVAL || ret == -ENOSYS || ret == -EOPNOTSUPP)
-                {
-                    tf->splice_supported = 0;
-                    tf->stage = TS_READ;
+                tf->in_progress = 0;
+            }
+            else if (tf->stage == TS_READ)
+            {
+                tf->stage = TS_WRITE;
+                tf->offset = 0;
+                tf->total = ret;
 
-                    ret = prepare_tranfer(ring, tf);
+                ret = prepare_transfer(ring, tf);
+                if (ret == -1)
+                {
+                    return -1;
+                }
+
+                submitted = 1;
+            }
+            else if (tf->stage == TS_WRITE)
+            {
+                tf->offset += ret;
+
+                if (tf->offset != tf->total)
+                {
+                    ret = prepare_transfer(ring, tf);
                     if (ret == -1)
                     {
                         return -1;
@@ -340,99 +499,13 @@ static int process_io_uring_completions(struct io_uring *ring)
                 }
                 else
                 {
-                    warnx("complete error");
-                    return -1;
+                    tf->in_progress = 0;
                 }
             }
             else
             {
-                if (ret == -EINTR)
-                {
-                    ret = prepare_tranfer(ring, tf);
-                    if (ret == -1)
-                    {
-                        return -1;
-                    }
-
-                    submitted = 1;
-                }
-                else
-                {
-                    warnx("complete error");
-                    return -1;
-                }
-            }
-        }
-        else
-        {
-            if (ret == 0)
-            {
-                // EOF
-                if (tf->stage == TS_SPLICE || tf->stage == TS_READ)
-                {
-                    if (tf->type == TT_STDIN)
-                    {
-                        ret = shutdown(tf->fd_out, SHUT_WR);
-                        if (ret == -1)
-                        {
-                            warn("shutdown");
-                            return -1;
-                        }
-                    }
-                    tf->open = 0;
-                    tf->in_progress = 0;
-                }
-                else
-                {
-                    warnx("transfer EOF");
-                    return -1;
-                }
-            }
-            else
-            {
-                // ret > 0
-                if (tf->stage == TS_SPLICE)
-                {
-                    tf->in_progress = 0;
-                }
-                else if (tf->stage == TS_READ)
-                {
-                    tf->stage = TS_WRITE;
-                    tf->offset = 0;
-                    tf->total = ret;
-
-                    ret = prepare_tranfer(ring, tf);
-                    if (ret == -1)
-                    {
-                        return -1;
-                    }
-
-                    submitted = 1;
-                }
-                else if (tf->stage == TS_WRITE)
-                {
-                    tf->offset += ret;
-
-                    if (tf->offset == tf->total)
-                    {
-                        tf->in_progress = 0;
-                    }
-                    else
-                    {
-                        ret = prepare_tranfer(ring, tf);
-                        if (ret == -1)
-                        {
-                            return -1;
-                        }
-
-                        submitted = 1;
-                    }
-                }
-                else
-                {
-                    warnx("invalid tranfer stage");
-                    return -1;
-                }
+                warnx("invalid transfer stage");
+                return -1;
             }
         }
 
@@ -463,7 +536,11 @@ int main(void)
     int ret;
 
     port = get_port();
-    if (port <= 0)
+    if (port == -1)
+    {
+        errx(EXIT_FAILURE, "get_port");
+    }
+    else if (port == 0)
     {
         // default port
         port = 5000;
@@ -528,24 +605,50 @@ int main(void)
     fds[VFD_STDIN].fd = STDIN_FILENO;
     fds[VFD_STDIN].events = POLLIN;
     fds[VFD_SOCK].fd = sock;
-    fds[VFD_SOCK].events = POLLIN | POLLRDHUP;
+    fds[VFD_SOCK].events = POLLIN;
 
     int error_encountered;
     error_encountered = 0;
 
+    int poll_timeout;
+
+    signal(SIGPIPE, SIG_IGN);
+
     while (tf_stdin.open || tf_sock.open)
     {
-        fds[VFD_STDIN].events = transfer_ready(&tf_stdin) ? POLLIN : 0;
-        fds[VFD_SOCK].events = transfer_ready(&tf_sock) ? (POLLIN | POLLRDHUP) : 0;
+        fds[VFD_STDIN].fd = transfer_ready(&tf_stdin) ? STDIN_FILENO : -1;
+        fds[VFD_SOCK].fd = transfer_ready(&tf_sock) ? sock : -1;
 
-        ret = poll(fds, VFD_COUNT, -1);
+        if (io_uring_sq_ready(&ring) > 0)
+        {
+            ret = io_uring_submit(&ring);
+            if (ret <= 0)
+            {
+                warn("io_uring_submit");
+                error_encountered = 1;
+                break;
+            }
+
+            poll_timeout = 0;
+        }
+        else
+        {
+            poll_timeout = -1;
+        }
+
+        ret = poll(fds, VFD_COUNT, poll_timeout);
         if (ret == -1)
         {
+            if (errno == EINTR)
+            {
+                continue;
+            }
             warn("poll");
             error_encountered = 1;
             break;
         }
 
+        // RING
         if (fds[VFD_RING].revents & POLLIN)
         {
             uint64_t count;
@@ -578,6 +681,7 @@ int main(void)
             break;
         }
 
+        // STDIN
         if (fds[VFD_STDIN].revents & (POLLIN | POLLHUP))
         {
             if (transfer_ready(&tf_stdin))
@@ -604,11 +708,8 @@ int main(void)
             break;
         }
 
-        if (fds[VFD_SOCK].revents & POLLHUP)
-        {
-            break;
-        }
-        if (fds[VFD_SOCK].revents & (POLLIN | POLLRDHUP))
+        // SOCK
+        if (fds[VFD_SOCK].revents & (POLLIN | POLLHUP))
         {
             if (transfer_ready(&tf_sock))
             {
